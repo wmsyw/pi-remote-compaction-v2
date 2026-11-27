@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import type { Model } from "@earendil-works/pi-ai";
+import { convertToLlm } from "@earendil-works/pi-coding-agent";
 import {
-	buildRemoteCompactionInput,
+	buildRemoteCompactionInput as buildInput,
 	isGptModelId,
 	isRemoteCompactionDetails,
 	replaceRemoteCompactionMarker,
@@ -29,6 +30,15 @@ const details: RemoteCompactionDetails = {
 	kind: REMOTE_COMPACTION_KIND,
 	item: { type: "compaction", id: "cmp_1", encrypted_content: "opaque" },
 };
+
+function buildRemoteCompactionInput(
+	target: Parameters<typeof buildInput>[0],
+	systemPrompt: string,
+	messages: Parameters<typeof buildInput>[2],
+	priorDetails?: RemoteCompactionDetails,
+) {
+	return buildInput(target, systemPrompt, messages, priorDetails, convertToLlm);
+}
 
 describe("payload guards", () => {
 	it("recognizes only gpt-prefixed model ids case-insensitively", () => {
@@ -121,6 +131,19 @@ describe("replaceRemoteCompactionMarker", () => {
 			expect(replaceRemoteCompactionMarker(payload, details)).toBe(payload);
 		}
 	});
+
+	it("recognizes omp's exact summary wrapper but not marker text inside an ordinary summary", () => {
+		const ompMarker = { role: "user", content: [{ type: "input_text", text: `Prior model work/tool state available.\nMUST build on prior work; NEVER duplicate prior work.\n\n<summary>\n${REMOTE_COMPACTION_MARKER}\n</summary>` }] };
+		expect<unknown>(replaceRemoteCompactionMarker({ input: [ompMarker] }, details).input).toEqual([details.item]);
+		const reminder = { type: "input_text", text: "<system-reminder>Fixture cwd</system-reminder>" };
+		const combined = { input: [{ role: "user", content: [reminder, ...ompMarker.content] }] };
+		expect<unknown>(replaceRemoteCompactionMarker(combined, details).input).toEqual([
+			{ role: "user", content: [reminder] },
+			details.item,
+		]);
+		const ordinary = { input: [{ role: "user", content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\nquoted ${REMOTE_COMPACTION_MARKER}\n</summary>` }] };
+		expect(replaceRemoteCompactionMarker(ordinary, details)).toBe(ordinary);
+	});
 });
 
 describe("buildRemoteCompactionInput", () => {
@@ -178,6 +201,17 @@ describe("buildRemoteCompactionInput", () => {
 		expect<unknown>(buildRemoteCompactionInput(model, "", ordinary, details)).toEqual([
 			details.item,
 			{ role: "user", content: [{ type: "input_text", text: "hello" }] },
+		]);
+	});
+
+	it("uses the current prompt instead of replaying stale Pi 1.6 system-message revisions", () => {
+		const input = buildRemoteCompactionInput(model, "current prompt", [
+			{ role: "system", content: "stale prompt", timestamp: 0 },
+			{ role: "user", content: "continue", timestamp: 1 },
+		]);
+		expect(input).toEqual([
+			{ role: "developer", content: "current prompt" },
+			{ role: "user", content: [{ type: "input_text", text: "continue" }] },
 		]);
 	});
 

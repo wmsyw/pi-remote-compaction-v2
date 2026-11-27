@@ -1,18 +1,18 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const extensionPath = fileURLToPath(new URL("../index.ts", import.meta.url));
 
 function localPiCli(): string {
-	return fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/dist/cli.js"));
+	return fileURLToPath(new URL("./bundle/cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 }
 
 describe("extension loader", () => {
-	it("loads through Pi's global jiti loader without deep-import failures", () => {
-		const piPath = existsSync("/opt/homebrew/bin/pi") ? "/opt/homebrew/bin/pi" : localPiCli();
+	it("loads through the pinned Pi 1.6.1 loader without deep-import failures", () => {
+		const piPath = localPiCli();
 		const result = Bun.spawnSync({
 			cmd: [
+				process.execPath,
 				piPath,
 				"--no-extensions",
 				"--extension",
@@ -30,5 +30,6 @@ describe("extension loader", () => {
 
 		expect(result.exitCode, output).toBe(0);
 		expect(output).not.toMatch(/Failed to load extension/i);
+		expect(output).not.toMatch(/host-provided.*(dependencies|peerDependencies)|non-wildcard/i);
 	});
 });

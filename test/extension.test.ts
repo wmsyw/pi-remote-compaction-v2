@@ -59,7 +59,7 @@ function context(overrides: Record<string, unknown> = {}) {
 				baseUrl: "https://auth.example.test/custom/",
 			}),
 		},
-		sessionManager: { buildContextEntries: () => [] },
+		sessionManager: { getBranch: () => [] },
 		getSystemPrompt: () => "System prompt",
 		...overrides,
 	};
@@ -165,7 +165,7 @@ describe("session_before_compact", () => {
 		});
 	});
 
-	it("restores the latest valid active remote item into iterative compaction input", async () => {
+	it("restores the latest active remote item from the compaction event branch", async () => {
 		const handlers = registerHandlers();
 		let body: any;
 		mockFetch(async (_url, init) => {
@@ -175,9 +175,9 @@ describe("session_before_compact", () => {
 		const entries = [
 			{ type: "compaction", details },
 			{ type: "message" },
-			{ type: "compaction", details: { kind: REMOTE_COMPACTION_KIND, item: null } },
 		];
 		const event = compactEvent({
+			branchEntries: entries,
 			preparation: {
 				...compactEvent().preparation,
 				messagesToSummarize: [
@@ -193,10 +193,79 @@ describe("session_before_compact", () => {
 		});
 		await handlers.session_before_compact(
 			event,
-			context({ sessionManager: { buildContextEntries: () => entries } }),
+			context({ sessionManager: { getBranch: () => [] } }),
 		);
 		expect(body.input).toContainEqual(priorItem);
 		expect(JSON.stringify(body.input)).not.toContain(REMOTE_COMPACTION_MARKER);
+	});
+
+	it("includes the ordinary previous summary and the split-turn prefix without reusing an older remote item", async () => {
+		const handlers = registerHandlers();
+		let body: { input: unknown[] } | undefined;
+		mockFetch(async (_url, init) => {
+			body = JSON.parse(String(init?.body));
+			return successResponse();
+		});
+		const event = compactEvent({
+			branchEntries: [{ type: "compaction", details }, { type: "compaction", summary: "local checkpoint" }],
+			preparation: {
+				...compactEvent().preparation,
+				previousSummary: "local checkpoint",
+				isSplitTurn: true,
+				turnPrefixMessages: [{ role: "user", content: "split request", timestamp: 2 }],
+			},
+		});
+		await handlers.session_before_compact(event, context());
+		const input = JSON.stringify(body?.input);
+		expect(input).toContain("local checkpoint");
+		expect(input).toContain("old request");
+		expect(input).toContain("split request");
+		expect(body?.input).not.toContainEqual(priorItem);
+	});
+
+	it("normalizes omp prompt arrays and resolves its complete headers exactly once", async () => {
+		const handlers = registerHandlers();
+		let body: { input: unknown[] } | undefined;
+		let headers: Headers | undefined;
+		let resolutions = 0;
+		mockFetch(async (_url, init) => {
+			body = JSON.parse(String(init?.body));
+			headers = new Headers(init?.headers);
+			return successResponse();
+		});
+		const signal = new AbortController().signal;
+		const ctx = context({
+			getSystemPrompt: () => ["first", "second"],
+			modelRegistry: {
+				find: () => model(),
+				getApiKeyAndHeaders: () => { throw new Error("must not resolve provider headers again"); },
+				getApiKey: async () => "N/A",
+				resolveModelHeaders: async (_model: unknown, receivedSignal: AbortSignal) => {
+					expect(receivedSignal).toBe(signal);
+					resolutions++;
+					return { Authorization: "configured auth", "X-Model": "dynamic" };
+				},
+			},
+		});
+		await handlers.session_before_compact(compactEvent({ signal }), ctx);
+		expect(resolutions).toBe(1);
+		expect(headers?.get("authorization")).toBe("configured auth");
+		expect(headers?.get("x-model")).toBe("dynamic");
+		expect(body?.input[0]).toEqual({ role: "developer", content: "first\n\nsecond" });
+	});
+
+	it("does not send tombstoned Authorization or omp's keyless sentinel", async () => {
+		const handlers = registerHandlers();
+		let fetches = 0;
+		mockFetch(async () => { fetches++; return successResponse(); });
+		for (const auth of [
+			{ ok: true, apiKey: "key", headers: { Authorization: null } },
+			{ ok: true, apiKey: "N/A" },
+		]) {
+			const ctx = context({ modelRegistry: { find: () => model(), getApiKeyAndHeaders: async () => auth } });
+			expect(await handlers.session_before_compact(compactEvent(), ctx)).toBeUndefined();
+		}
+		expect(fetches).toBe(0);
 	});
 
 	it("falls back locally without fetch for ineligible or unconfigured cases", async () => {
@@ -249,7 +318,7 @@ describe("session_before_compact", () => {
 });
 
 describe("before_provider_request", () => {
-	it("replays the latest valid active compaction item without mutating payload", () => {
+	it("replays the latest active compaction item without mutating payload", () => {
 		const handlers = registerHandlers();
 		const markerInput = {
 			role: "user",
@@ -265,12 +334,11 @@ describe("before_provider_request", () => {
 		const entries = [
 			{ type: "compaction", details },
 			{ type: "message", details: { kind: REMOTE_COMPACTION_KIND, item: { id: "wrong" } } },
-			{ type: "compaction", details: { kind: REMOTE_COMPACTION_KIND, item: null } },
 		];
 
 		const result = handlers.before_provider_request(
 			{ type: "before_provider_request", payload },
-			context({ sessionManager: { buildContextEntries: () => entries } }),
+			context({ sessionManager: { getBranch: () => entries } }),
 		);
 
 		expect(payload).toEqual(snapshot);
@@ -280,12 +348,30 @@ describe("before_provider_request", () => {
 		expect(result.input).toEqual([priorItem, { role: "user", content: "next" }]);
 	});
 
+	it("does not search past a local compaction, invalid latest compaction, or reset boundary", () => {
+		const handlers = registerHandlers();
+		const payload = {
+			input: [{ role: "user", content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${REMOTE_COMPACTION_MARKER}\n</summary>` }],
+		};
+		for (const boundary of [
+			{ type: "compaction", summary: "local checkpoint" },
+			{ type: "compaction", details: { kind: REMOTE_COMPACTION_KIND, item: null } },
+			{ type: "compaction", summary: "local checkpoint", details },
+			{ type: "reset_boundary" },
+		]) {
+			expect(handlers.before_provider_request(
+				{ payload },
+				context({ sessionManager: { getBranch: () => [{ type: "compaction", details }, boundary] } }),
+			)).toBeUndefined();
+		}
+	});
+
 	it("returns undefined when active details have no marker target", () => {
 		const handlers = registerHandlers();
 		const payload = { model: "gpt-5.4", input: [{ role: "user", content: "ordinary" }] };
 		const result = handlers.before_provider_request(
 			{ type: "before_provider_request", payload },
-			context({ sessionManager: { buildContextEntries: () => [{ type: "compaction", details }] } }),
+			context({ sessionManager: { getBranch: () => [{ type: "compaction", details }] } }),
 		);
 		expect(result).toBeUndefined();
 	});
@@ -305,15 +391,15 @@ describe("before_provider_request", () => {
 				},
 			],
 		};
-		const activeEntries = { buildContextEntries: () => [{ type: "compaction", details }] };
+		const activeEntries = { getBranch: () => [{ type: "compaction", details }] };
 		const cases = [
 			context({ model: undefined, sessionManager: activeEntries }),
 			context({ model: model({ id: "o4-mini" }), sessionManager: activeEntries }),
 			context({ model: model({ api: "openai-completions" }), sessionManager: activeEntries }),
-			context({ sessionManager: { buildContextEntries: () => [] } }),
+			context({ sessionManager: { getBranch: () => [] } }),
 			context({
 				sessionManager: {
-					buildContextEntries: () => [{ type: "message", details }],
+					getBranch: () => [{ type: "message", details }],
 				},
 			}),
 		];

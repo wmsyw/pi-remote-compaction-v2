@@ -10,5 +10,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["src", "test", "index.ts"]
+  "include": ["src", "test", "index.ts", "omp.ts"]
 }

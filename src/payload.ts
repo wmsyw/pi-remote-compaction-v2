@@ -1,5 +1,5 @@
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import { convertToLlm } from "@earendil-works/pi-coding-agent";
+import type { convertToLlm } from "@earendil-works/pi-coding-agent";
 
 import {
 	REMOTE_COMPACTION_KIND,
@@ -12,6 +12,7 @@ const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not suppor
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
 const COMPACTION_SUMMARY_PREFIX =
 	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const OMP_COMPACTION_SUMMARY_PREFIX = "Prior model work/tool state available.\nMUST build on prior work; NEVER duplicate prior work.\n\n<summary>\n";
 const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
 
 type AgentMessages = Parameters<typeof convertToLlm>[0];
@@ -19,10 +20,6 @@ type ResponsesInput = readonly unknown[];
 type AssistantMessage = Extract<Message, { role: "assistant" }>;
 type AssistantContent = AssistantMessage["content"][number];
 
-function asResponseCompactionInputItem(details: RemoteCompactionDetails): Record<string, unknown> {
-	// `isRemoteCompactionDetails` validates that the opaque item has `type: "compaction"`.
-	return details.item;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -134,7 +131,7 @@ function convertResponsesMessages(model: Model<Api>, systemPrompt: string, sourc
 	const messages: unknown[] = [];
 	if (systemPrompt) {
 		const supportsDeveloperRole =
-			!isRecord(model.compat) || model.compat.supportsDeveloperRole !== false;
+			!model.compat || !("supportsDeveloperRole" in model.compat) || model.compat.supportsDeveloperRole !== false;
 		const role = model.reasoning && supportsDeveloperRole ? "developer" : "system";
 		messages.push({ role, content: sanitizeSurrogates(systemPrompt) });
 	}
@@ -196,7 +193,11 @@ function convertResponsesMessages(model: Model<Api>, systemPrompt: string, sourc
 		existingToolResultIds = new Set();
 	};
 	for (const message of transformed) {
-		if (message.role === "user") {
+		if (message.role === "system") {
+			// Pi 1.6 represents prompt changes as transcript messages. The hook
+			// already supplies the current effective prompt, not its stale versions.
+			continue;
+		} else if (message.role === "user") {
 			insertMissingToolResults();
 			const rawContent =
 				typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
@@ -282,36 +283,28 @@ function convertResponsesMessages(model: Model<Api>, systemPrompt: string, sourc
 	return messages;
 }
 
-function getTextContent(content: unknown): string | undefined {
-	if (typeof content === "string") {
-		return content;
-	}
-	if (!Array.isArray(content) || content.length === 0) {
-		return undefined;
-	}
-
-	const text: string[] = [];
-	for (const part of content) {
-		if (!isRecord(part) || typeof part.text !== "string") {
-			return undefined;
-		}
-		text.push(part.text);
-	}
-	return text.join("");
+function isMarkerText(text: unknown): boolean {
+	return text === COMPACTION_SUMMARY_PREFIX + REMOTE_COMPACTION_MARKER + COMPACTION_SUMMARY_SUFFIX ||
+		text === OMP_COMPACTION_SUMMARY_PREFIX + REMOTE_COMPACTION_MARKER + COMPACTION_SUMMARY_SUFFIX;
 }
 
-function responseItemContainsMarker(item: unknown): boolean {
-	if (!isRecord(item) || item.role !== "user") {
-		return false;
-	}
+function replaceMarkerInItem(item: unknown, details: RemoteCompactionDetails): unknown[] | undefined {
+	if (!isRecord(item) || item.role !== "user") return undefined;
+	const { content } = item;
+	if (isMarkerText(content)) return [details.item];
+	if (!Array.isArray(content)) return undefined;
 
-	const text = getTextContent(item.content);
-	return (
-		text !== undefined &&
-		text.startsWith(COMPACTION_SUMMARY_PREFIX) &&
-		text.endsWith(COMPACTION_SUMMARY_SUFFIX) &&
-		text.includes(REMOTE_COMPACTION_MARKER)
-	);
+	// OMP can prepend its date/cwd reminder as a separate input_text block.
+	const index = content.findIndex((part) => isRecord(part) && part.type === "input_text" && isMarkerText(part.text));
+	if (index === -1) return undefined;
+	if (content.slice(index + 1).some((part) => isRecord(part) && part.type === "input_text" && isMarkerText(part.text))) {
+		throw new Error("Remote compaction marker appears in multiple Responses input blocks");
+	}
+	const replacement: unknown[] = [];
+	if (index > 0) replacement.push({ ...item, content: content.slice(0, index) });
+	replacement.push(details.item);
+	if (index + 1 < content.length) replacement.push({ ...item, content: content.slice(index + 1) });
+	return replacement;
 }
 
 export function isGptModelId(id: string): boolean {
@@ -333,32 +326,33 @@ export function replaceRemoteCompactionMarker(payload: unknown, details: RemoteC
 		return payload;
 	}
 
-	const matchingIndexes: number[] = [];
+	let matchingIndex = -1;
+	let replacement: unknown[] | undefined;
 	for (let index = 0; index < payload.input.length; index += 1) {
-		if (responseItemContainsMarker(payload.input[index])) {
-			matchingIndexes.push(index);
-		}
+		const found = replaceMarkerInItem(payload.input[index], details);
+		if (!found) continue;
+		if (replacement) throw new Error("Remote compaction marker appears in multiple Responses input items");
+		matchingIndex = index;
+		replacement = found;
 	}
-
-	if (matchingIndexes.length === 0) {
-		return payload;
-	}
-	if (matchingIndexes.length > 1) {
-		throw new Error("Remote compaction marker appears in multiple Responses input items");
-	}
+	if (!replacement) return payload;
 
 	const input = payload.input.slice();
-	input[matchingIndexes[0]] = details.item;
+	input.splice(matchingIndex, 1, ...replacement);
 	return { ...payload, input };
 }
+
 
 export function buildRemoteCompactionInput(
 	model: Model<Api>,
 	systemPrompt: string,
 	messages: AgentMessages,
-	priorDetails?: RemoteCompactionDetails,
+	priorDetails: RemoteCompactionDetails | undefined,
+	convertMessages: (messages: AgentMessages) => Message[],
 ): ResponsesInput {
-	const input = convertResponsesMessages(model, systemPrompt, convertToLlm(messages));
+	// The host converter is injected by the entrypoint; this module never loads
+	// another host's SDK into OMP's module registry.
+	const input = convertResponsesMessages(model, systemPrompt, convertMessages(messages));
 
 	if (priorDetails === undefined) {
 		return input;
@@ -373,5 +367,5 @@ export function buildRemoteCompactionInput(
 	const firstItem = input[0];
 	const insertAt =
 		isRecord(firstItem) && (firstItem.role === "system" || firstItem.role === "developer") ? 1 : 0;
-	return [...input.slice(0, insertAt), asResponseCompactionInputItem(priorDetails), ...input.slice(insertAt)];
+	return [...input.slice(0, insertAt), priorDetails.item, ...input.slice(insertAt)];
 }
